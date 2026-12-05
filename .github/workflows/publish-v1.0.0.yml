@@ -1,0 +1,75 @@
+name: Publish Gragas Assist v1.0.0
+on:
+  push:
+    branches:
+      - release/v1.0.0
+permissions:
+  contents: write
+jobs:
+  publish:
+    if: github.repository == 'bolo422/py-gragas-assist-lcu'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Fetch the exact published source
+        run: |
+          git init source
+          git -C source remote add origin "https://github.com/${GITHUB_REPOSITORY}.git"
+          git -C source fetch --no-tags --depth=1 origin 0a347c891236f544ee13a544a2b01163ded767f5
+          git -C source checkout --detach FETCH_HEAD
+          test "$(git -C source rev-parse HEAD)" = "0a347c891236f544ee13a544a2b01163ded767f5"
+      - name: Build and verify the release ZIP
+        run: |
+          python3 - <<'PY'
+          import hashlib
+          import zipfile
+          from pathlib import Path
+          
+          files = ["start.bat","app.py","automation.py","lcu.py","portraits.py","index.html","champions.json","README.md","LICENSE.txt"]
+          expected = {"start.bat":"4a7108bf05a4ecd5ea2d4cfa725624668013d95a8271f4f1c91f318632822c50","app.py":"4b29b32176b5d27528d903a532162fe81756f01cae90d534e44cbe6a04c58be8","automation.py":"846ae46426c19dd8aeebf9e3ffa612fe1bb99bb156167ad01f2a5615dcfaf886","lcu.py":"b8a83206675ca01d5c77091776dd337a8a15db18e9174ac582e35dddf72b2dd4","portraits.py":"3b8d93276f6a2e70298ba0c1a71785fff3e6bb9497ecae83bb7edc81e06b8403","index.html":"f07a4390bd797ab36c2bd05061e8aa1e39e4b5ddb5f49fcf9c33b79a3218bd20","champions.json":"9b1dcdee431cc87f00cae0786fc92137a82e1c74b11c09f16eaea0b7f3136715","README.md":"dab265b1bf629f1372cd23f39f6993fe986d0dbb97ff1c77201f4de7de8dffd4","LICENSE.txt":"e66b00530a715184d00293b90475cf49d6ab90d1de83dd078068809ba4ec7b6a"}
+          archive = Path("GragasAssist-v1.0.0.zip")
+          with zipfile.ZipFile(archive, "w", compression=zipfile.ZIP_STORED, allowZip64=False) as package:
+              for name in files:
+                  data = (Path("source") / name).read_bytes()
+                  assert hashlib.sha256(data).hexdigest() == expected[name], name
+                  info = zipfile.ZipInfo(name, date_time=(2026, 12, 5, 0, 0, 0))
+                  info.create_system = 3
+                  info.external_attr = 0o100644 << 16
+                  info.compress_type = zipfile.ZIP_STORED
+                  package.writestr(info, data)
+          with zipfile.ZipFile(archive) as package:
+              assert package.testzip() is None
+              assert set(package.namelist()) == set(files)
+          assert hashlib.sha256(archive.read_bytes()).hexdigest() == "b56833cf88782cb0f52e7c76b4997929412d82150db97b51020f351258e25a33"
+          print(f"Verified {archive.name} ({archive.stat().st_size} bytes).")
+          PY
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cat > release-notes.md <<'NOTES'
+          ## Gragas Assist v1.0.0
+          
+          Nova implementação com interface web local e sem dependências externas de Python.
+          
+          - Aceite, pré-pick, pick e ban automáticos com controles independentes.
+          - Até três campeões por ordem de preferência para picks e bans.
+          - Proteção de pré-picks dos aliados e revalidação antes dos banimentos.
+          - Espera aleatória entre 3 e 5 segundos antes das ações automáticas.
+          - Retratos dos campeões, catálogo atualizado e cache local.
+          - Salvamento automático das preferências e reconexão ao League Client.
+          
+          ### Instalação (Windows)
+          
+          1. Instale o Python 3.10 ou superior, se ainda não estiver instalado.
+          2. Baixe o arquivo `GragasAssist-v1.0.0.zip` anexado a esta release.
+          3. Extraia todos os arquivos na mesma pasta e execute `start.bat`.
+          4. Configure as preferências na página aberta pelo aplicativo.
+          
+          O pacote contém somente os arquivos necessários à execução, o README e a licença MIT.
+          
+          SHA-256 do ZIP: `b56833cf88782cb0f52e7c76b4997929412d82150db97b51020f351258e25a33`
+          
+          Aviso: a LCU não é oficialmente suportada para aplicativos de terceiros. Automatizações podem violar as regras da Riot; utilize a seu critério.
+          NOTES
+          gh release create v1.0.0 "GragasAssist-v1.0.0.zip" --repo "$GITHUB_REPOSITORY" --target "0a347c891236f544ee13a544a2b01163ded767f5" --title "Gragas Assist v1.0.0" --notes-file release-notes.md --latest
