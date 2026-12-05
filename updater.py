@@ -21,7 +21,7 @@ from urllib.parse import urlsplit
 
 
 # Change this in each release, together with its tag and ZIP name.
-APP_VERSION = "1.1.0"
+APP_VERSION = "1.1.1"
 REPOSITORY = "bolo422/py-gragas-assist-lcu"
 LATEST_RELEASE_URL = f"https://api.github.com/repos/{REPOSITORY}/releases/latest"
 
