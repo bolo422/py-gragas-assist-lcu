@@ -1,0 +1,116 @@
+name: Publish Gragas Assist v1.1.1
+on:
+  push:
+    branches:
+      - release/v1.1.1
+permissions:
+  contents: write
+jobs:
+  publish:
+    if: github.repository == 'bolo422/py-gragas-assist-lcu'
+    runs-on: ubuntu-latest
+    timeout-minutes: 7
+    steps:
+      - name: Fetch the exact published source
+        run: |
+          git init source
+          git -C source remote add origin "https://github.com/${GITHUB_REPOSITORY}.git"
+          git -C source fetch --no-tags --depth=1 origin 207f4f98811f03fbf3ebfc40d2bd146e6cda3e58
+          git -C source checkout --detach FETCH_HEAD
+          test "$(git -C source rev-parse HEAD)" = "207f4f98811f03fbf3ebfc40d2bd146e6cda3e58"
+      - name: Run the test suite
+        working-directory: source
+        run: python3 -B -m unittest discover -s tests -v
+      - name: Build and verify the release ZIP
+        run: |
+          python3 - <<'PY'
+          import hashlib
+          import sys
+          import tempfile
+          import zipfile
+          from pathlib import Path
+
+          sys.path.insert(0, str(Path("source").resolve()))
+          from updater import APP_VERSION, PACKAGE_FILES, extract_package
+          files = ["automation.py","lcu.py","portraits.py","champions.json","index.html","README.md","LICENSE.txt","app.py","start.bat","updater.py"]
+          expected = {"automation.py":"76cdbe8bffea611775ecdd98697818ce390c59d70d1c78bc948512f338e2fff9","lcu.py":"073bd45749291826eca7c997311323af4fd299a89cd6ab5e6752565511145b65","portraits.py":"3b8d93276f6a2e70298ba0c1a71785fff3e6bb9497ecae83bb7edc81e06b8403","champions.json":"9b1dcdee431cc87f00cae0786fc92137a82e1c74b11c09f16eaea0b7f3136715","index.html":"07ebca1ae49993f5f80ae5b10f7c1a07d0c0a09456ad9cd7c73bcf3b4b62de82","README.md":"758aaca92a7e15420ec7e67734643f896592fe840cbad8db4658dc6bbbd97847","LICENSE.txt":"e66b00530a715184d00293b90475cf49d6ab90d1de83dd078068809ba4ec7b6a","app.py":"ea5ba7ebc6f836f7f55b70b31b000ab156da98f670d764409ae0914f8d4e2222","start.bat":"4a7108bf05a4ecd5ea2d4cfa725624668013d95a8271f4f1c91f318632822c50","updater.py":"8982926791ad6da4fc3a32a1cb24d0163260a3a465af3c5808d57346e388c85d"}
+          assert APP_VERSION == "1.1.1"
+          assert list(PACKAGE_FILES) == files
+          archive = Path("GragasAssist-v1.1.1.zip")
+          with zipfile.ZipFile(archive, "w", compression=zipfile.ZIP_STORED, allowZip64=False) as package:
+              for name in files:
+                  data = (Path("source") / name).read_bytes()
+                  assert hashlib.sha256(data).hexdigest() == expected[name], name
+                  info = zipfile.ZipInfo(name, date_time=(2026, 12, 5, 0, 0, 0))
+                  info.create_system = 3
+                  info.external_attr = 0o100644 << 16
+                  info.compress_type = zipfile.ZIP_STORED
+                  package.writestr(info, data)
+          with zipfile.ZipFile(archive) as package:
+              assert package.testzip() is None
+              assert package.namelist() == files
+          assert archive.stat().st_size == 126503
+          assert hashlib.sha256(archive.read_bytes()).hexdigest() == "09d7f713432a431748a14f607cb2df7783119faf1aa0e86ca28e20277de1577a"
+          with tempfile.TemporaryDirectory() as directory:
+              assert extract_package(archive.read_bytes(), Path(directory), APP_VERSION) == PACKAGE_FILES
+              for name in files:
+                  assert hashlib.sha256((Path(directory) / name).read_bytes()).hexdigest() == expected[name]
+          print(f"Verified {archive.name} ({archive.stat().st_size} bytes).")
+          PY
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cat > release-notes.md <<'NOTES'
+          ## Gragas Assist v1.1.1
+
+          Release destinada a testar o atualizador introduzido na v1.1.0. A única alteração é a versão estática do aplicativo; não há alterações nas automações.
+
+          ### Atualização pelo aplicativo
+
+          1. Abra o Gragas Assist v1.1.0.
+          2. Aguarde a consulta automática ao GitHub ou clique em **Verificar atualizações**.
+          3. Clique em **Atualizar para v1.1.1** e aguarde a conclusão.
+          4. Encerre o aplicativo e execute `start.bat` novamente. A versão exibida deverá ser v1.1.1 e as preferências serão preservadas.
+
+          Quem ainda utiliza a v1.0.0 pode baixar o ZIP desta release e extrair os arquivos na pasta de instalação, preservando `data/`.
+
+          SHA-256 do ZIP: `09d7f713432a431748a14f607cb2df7783119faf1aa0e86ca28e20277de1577a`
+          NOTES
+          gh release create v1.1.1 "GragasAssist-v1.1.1.zip" --repo "$GITHUB_REPOSITORY" --target "207f4f98811f03fbf3ebfc40d2bd146e6cda3e58" --title "Gragas Assist v1.1.1" --notes-file release-notes.md --latest
+      - name: Verify the published asset and updater compatibility
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 - <<'PY'
+          import hashlib
+          import json
+          import os
+          import subprocess
+          import sys
+          import tempfile
+          import time
+          from pathlib import Path
+
+          sys.path.insert(0, str(Path("source").resolve()))
+          from updater import parse_release
+          repo = os.environ["GITHUB_REPOSITORY"]
+          expected = "09d7f713432a431748a14f607cb2df7783119faf1aa0e86ca28e20277de1577a"
+          for attempt in range(12):
+              release = json.loads(subprocess.check_output(["gh", "api", f"repos/{repo}/releases/latest"]))
+              assets = [a for a in release.get("assets", []) if a.get("name") == "GragasAssist-v1.1.1.zip"]
+              if release.get("tag_name") == "v1.1.1" and len(assets) == 1 and assets[0].get("digest") == "sha256:" + expected:
+                  break
+              time.sleep(2)
+          else:
+              raise RuntimeError("Latest release metadata or asset digest did not match.")
+          version, asset = parse_release(release, current="1.1.0")
+          assert version == "1.1.1" and asset.sha256 == expected and asset.size == 126503
+          with tempfile.TemporaryDirectory() as directory:
+              subprocess.run(["gh", "release", "download", "v1.1.1", "--repo", repo, "--pattern", "GragasAssist-v1.1.1.zip", "--dir", directory], check=True)
+              assert hashlib.sha256((Path(directory) / "GragasAssist-v1.1.1.zip").read_bytes()).hexdigest() == expected
+          print("Verified latest release, published ZIP bytes and updater compatibility.")
+          print(release["html_url"])
+          print(asset.url)
+          print("sha256:" + expected)
+          PY
