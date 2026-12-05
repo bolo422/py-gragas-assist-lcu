@@ -1,328 +1,449 @@
-import urllib3
-urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
+"""Gragas Assist: a dependency-free, loopback-only web application."""
 
-from flask import Flask, render_template, jsonify, request, redirect, url_for
+from __future__ import annotations
+
+import argparse
 import json
 import os
-import requests
+import re
+import secrets
+import socket
 import threading
 import time
-import random
-import argparse
-from login import generate_auth
-from summoner import Summoner
-from matchmaking import accept_ready_check, get_gameflow_phase, GameflowPhase
-from dragonapi import fetch_all_champions, parse_champions
-from champion_select import manage_champion_selection
-from logger import log, LogLevel, parse_str, set_log_level
+import urllib.request
+import webbrowser
+from collections import deque
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 
-app = Flask(__name__)
-
-auth_info = {}
-summoner = None
-should_mock_lcu = False
-have_gameflow_check_started = False
-champions = parse_champions()
-server_restart_time = str(time.time())
-pause_checking_gameflow = False
-
-def load_persistent_data():
-    file_path = 'persistent_data.json'
-    default_data = {
-        'accept_matches': False,
-        'selected_ban_champions': [],
-        'selected_pick_champions': []
-    }
-
-    if not os.path.exists(file_path):
-        # File doesn't exist, create it with default data
-        with open(file_path, 'w') as f:
-            json.dump(default_data, f, ensure_ascii=False, indent=4)
-        return default_data
-
-    try:
-        with open(file_path, 'r') as f:
-            data = json.load(f)
-        
-        # Validate the loaded data
-        if not all(key in data for key in default_data.keys()):
-            raise ValueError("Invalid data structure in persistent_data.json")
-        
-        return data
-    except (json.JSONDecodeError, ValueError):
-        # File exists but is not valid JSON or has invalid structure
-        # Overwrite with default data
-        with open(file_path, 'w') as f:
-            json.dump(default_data, f, ensure_ascii=False, indent=4)
-        return default_data
-
-# Add this function to save persistent data
-def save_persistent_data():
-    global persistent_data
-    data = {
-        'accept_matches': accept_matches,
-        'selected_ban_champions': selected_ban_champions,
-        'selected_pick_champions': selected_pick_champions
-    }
-    try:
-        with open('persistent_data.json', 'w') as f:
-            json.dump(data, f, ensure_ascii=False, indent=4)
-        persistent_data = data
-    except Exception as e:
-        log(LogLevel.ERROR, f"Error saving persistent data: {e}")
-
-persistent_data = load_persistent_data()
-accept_matches = persistent_data['accept_matches']
-selected_ban_champions = persistent_data['selected_ban_champions']
-selected_pick_champions = persistent_data['selected_pick_champions']
-
-def get_summoner_data():
-    global auth_info, summoner
-    auth_info = generate_auth(should_mock_lcu)
-    summoner = Summoner.get_current_summoner(auth_info)
-    return summoner
-
-@app.route('/')
-def index():
-    if summoner:
-        start_gameflow_check()
-        return redirect(url_for('actions'))
-    return render_template('index.html', summoner=summoner)
-
-@app.route('/champions')
-def get_champions():
-    global champions
-    try:
-        champions = parse_champions
-        return jsonify(champions), 200
-    except Exception as e:
-        log(LogLevel.ERROR, f"Error loading champions: {e}")
-        return jsonify({"error": "Unable to load champions"}), 500
-
-@app.route('/actions', methods=['GET', 'POST'])
-def actions():
-    global accept_matches, summoner, selected_ban_champions, selected_pick_champions, champions
-    if request.method == 'POST':
-        accept_matches = request.form.get('accept_matches') == 'true'
-        save_persistent_data()
-        return '', 204
-    
-    champions = parse_champions()
-    start_gameflow_check()
-    
-    return render_template('actions.html', 
-                           accept_matches=accept_matches, 
-                           summoner=summoner, 
-                           champions=champions,
-                           selected_ban_champions=selected_ban_champions,
-                           selected_pick_champions=selected_pick_champions)
-
-@app.route('/check_restart')
-def check_restart():
-    # Retorna o valor atual de server_restart_time para o frontend
-    return jsonify({'server_restart_time': server_restart_time})
-
-@app.route('/actions/select_champion', methods=['POST'])
-def select_champion():
-    global selected_ban_champions, selected_pick_champions
-    data = request.get_json()
-    champion_key = data['champion']
-    champion_type = data['type']  # 'ban' ou 'pick'
-    is_selecting = data['selecting']  # True se está selecionando, False se desmarcando
-
-    if champion_type == 'ban':
-        if is_selecting:
-            if len(selected_ban_champions) < 3:
-                selected_ban_champions.append(champion_key)
-        else:
-            if champion_key in selected_ban_champions:
-                selected_ban_champions.remove(champion_key)
-
-    elif champion_type == 'pick':
-        if is_selecting:
-            if len(selected_pick_champions) < 3:
-                selected_pick_champions.append(champion_key)
-        else:
-            if champion_key in selected_pick_champions:
-                selected_pick_champions.remove(champion_key)
+from automation import AutomationEngine, Settings
+from lcu import CHAMPION_SUMMARY, GAMEFLOW, LcuClient, LcuError, discover_credentials
+from portraits import DDRAGON, PortraitCache, valid_icon_name
 
 
-    #with open('selected_champions_dump.json', 'w') as dump_file:
-    #    json.dump(selected_ban_champions, dump_file)
-    #log(LogLevel.ERROR, selected_ban_champions)
+ROOT = Path(__file__).resolve().parent
+DEFAULT_PORT = 8765
 
-    save_persistent_data()
-    return jsonify({
-        'selectedChampions': {
-            'bans': selected_ban_champions,
-            'picks': selected_pick_champions
-        }
-    })
 
-@app.route('/actions/toggle_pause_gameflow_check', methods=['POST'])
-def toggle_pause_gameflow_check():
-    global pause_checking_gameflow
-    pause_checking_gameflow = not pause_checking_gameflow
-    log(LogLevel.INFO, "Gameflow checking is paused." if pause_checking_gameflow else "Gameflow checking is resumed.")
-    return jsonify({"paused": pause_checking_gameflow})
+def write_json(path: Path, data: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_suffix(".tmp")
+    temporary.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n",
+                         encoding="utf-8")
+    os.replace(temporary, path)
 
-@app.route('/actions/get_pause_gameflow_check', methods=['GET'])
-def get_pause_gameflow_check():
-    return jsonify({"paused": pause_checking_gameflow})
 
-def job_check_gameflow():
-    """
-    Verifica o estado do game flow e aceita a partida se necessário.
-    Executa em um intervalo aleatório entre 1 e 3 segundos.
-    """
-    global accept_matches, auth_info, pause_checking_gameflow
-    min_interval = 5
-    max_interval = 10
-    while True:
-        if pause_checking_gameflow:
-            log(LogLevel.INFO, "Gameflow checking is paused.")
-            time.sleep(5)
+def read_json(path: Path):
+    return json.loads(path.read_text(encoding="utf-8-sig"))
+
+
+def make_catalog(champions: list[dict], version: str, source: str) -> dict:
+    by_id: dict[int, dict] = {}
+    for champion in champions:
+        try:
+            champion_id = int(champion["id"])
+            name = champion["name"]
+            if champion_id > 0 and isinstance(name, str) and name.strip():
+                entry = {"id": champion_id, "name": name.strip()}
+                image = champion.get("image")
+                if isinstance(image, dict):
+                    image = image.get("full")
+                if valid_icon_name(image):
+                    entry["image"] = image
+                by_id[champion_id] = entry
+        except (KeyError, ValueError, TypeError):
             continue
+    # A partial/corrupt download must not replace the complete cached roster.
+    if len(by_id) < 100:
+        raise ValueError("Catálogo de campeões incompleto.")
+    return {
+        "version": version,
+        "source": source,
+        "champions": sorted(by_id.values(), key=lambda item: item["name"].casefold()),
+    }
 
-        phase = get_gameflow_phase(auth_info['url'], auth_info['basic_token'])
-        log(LogLevel.REGULAR, f"Current gameflow phase: {phase}")
-        log(LogLevel.REGULAR, 'accept_matches:', accept_matches, 'thread: ', threading.current_thread())
-        if phase == GameflowPhase.READY_CHECK and accept_matches:
-            success = accept_ready_check(auth_info['url'], auth_info['basic_token'])
-            log(LogLevel.INFO, f"Accepted ready check: {success}")
-        
-        if phase == GameflowPhase.CHAMP_SELECT and (selected_ban_champions or selected_pick_champions):
-            ban_champion_list = []
-            pick_champion_list = []
 
-            for champion_key in selected_ban_champions:
-                ban_champion_list.append(champions[champion_key])
+def read_catalog(path: Path) -> dict:
+    data = read_json(path)
+    return make_catalog(data["champions"], data["version"], data["source"])
 
-            for champion_key in selected_pick_champions:
-                pick_champion_list.append(champions[champion_key])
 
-            manage_champion_selection(
-                auth_info['url'], 
-                auth_info['basic_token'], 
-                summoner.summoner_id,
-                pick_champion_list,
-                ban_champion_list
-                )
-            
-        if phase == GameflowPhase.IN_PROGRESS:
-            log(LogLevel.INFO, "Game in progress. Changing interval to 60 seconds.")
-            min_interval = 55
-            max_interval = 75
-        else:
-            min_interval = 5
-            max_interval = 10
+def fetch_json(url: str):
+    request = urllib.request.Request(url, headers={"User-Agent": "GragasAssist/1.0"})
+    with urllib.request.urlopen(request, timeout=8) as response:
+        data = response.read(4 * 1024 * 1024 + 1)
+        if len(data) > 4 * 1024 * 1024:
+            raise ValueError("Resposta de catálogo muito grande.")
+        return json.loads(data)
 
-        time.sleep(random.uniform(min_interval, max_interval))
 
-def start_thread(target):
-    log(LogLevel.WARNING, '!!!!!!!!!!!!!!!!!!!!!!!!! Starting thread:', target)
-    threading.Thread(target=target, daemon=True).start()
+def fetch_catalog() -> dict:
+    versions = fetch_json(f"{DDRAGON}/api/versions.json")
+    if not isinstance(versions, list) or not versions:
+        raise ValueError("Lista de versões do Data Dragon inválida.")
+    version = versions[0]
+    if not isinstance(version, str) or not re.fullmatch(r"\d+\.\d+\.\d+", version):
+        raise ValueError("Versão do Data Dragon inválida.")
+    data = fetch_json(f"{DDRAGON}/cdn/{version}/data/pt_BR/champion.json")
+    return make_catalog(
+        [{"id": row["key"], "name": row["name"], "image": row.get("image")}
+         for row in data["data"].values()],
+        version, "Riot Data Dragon",
+    )
 
-def start_gameflow_check():
-    global have_gameflow_check_started
-    if have_gameflow_check_started:
-        return
-    have_gameflow_check_started = True
-    start_thread(job_check_gameflow)
 
-@app.route('/start', methods=['POST'])
-def start():
-    global summoner
-    summoner = get_summoner_data()
-    if summoner:
-        start_gameflow_check()
-        return redirect(url_for('actions'))
-    return '', 204
+class AppState:
+    def __init__(self, data_dir: Path):
+        self.data_dir = data_dir
+        self.portraits = PortraitCache(data_dir / "champion-icons")
+        self.lock = threading.RLock()
+        self.stop = threading.Event()
+        self.logs = deque(maxlen=100)
+        self.connection = "waiting"
+        self.phase: str | None = None
+        self.detail = "Abra o cliente do League of Legends. A conexão é automática."
+        self.catalog_revision = 1
+        self.catalog_loading = False
+        self.catalog_status = "Lista local disponível."
+        self.settings_revision = 0
+        self.catalog = read_catalog(ROOT / "champions.json")
+        self.settings = Settings()
 
-@app.route('/accept_match', methods=['POST'])
-def accept_match():
-    global auth_info
-    if not auth_info:
-        return jsonify({"error": "Authentication information is missing."}), 400
+        try:
+            cached = read_catalog(self.data_dir / "champions-cache.json")
+            if len(cached["champions"]) >= len(self.catalog["champions"]):
+                self.catalog = cached
+                self.catalog_status = "Catálogo em cache disponível."
+        except (OSError, ValueError, KeyError, TypeError):
+            pass
+        try:
+            self.settings = Settings.from_dict(read_json(self.data_dir / "settings.json"))
+        except FileNotFoundError:
+            pass
+        except (OSError, ValueError, TypeError):
+            self.log("Preferências locais inválidas; automações iniciadas desligadas.")
+        self.log(f"Gragas Assist iniciado. {len(self.catalog['champions'])} campeões disponíveis.")
 
-    success = accept_ready_check(auth_info['url'], auth_info['basic_token'])
-    return jsonify({"success": success}), 200
+    def log(self, message: str) -> None:
+        with self.lock:
+            stamp = time.strftime("%H:%M:%S")
+            self.logs.append({"time": stamp, "message": message})
+        print(f"[{stamp}] {message}", flush=True)
 
-@app.route('/login_data', methods=['GET'])
-def login_data():
-    log(LogLevel.WARNING, "fetching login data")
-    with open('login_data.json', 'r') as f:
-        return f.read()
+    def get_settings(self) -> Settings:
+        with self.lock:
+            return self.settings
 
-def check_and_capitalize_champion(champion_key):
-    global champions
-    # validate if the champion key is in the champions list
-    # case insensitive
-    for key in champions:
-        if key.lower() == champion_key.lower():
-            return key
-    return None
+    def save_settings(self, settings: Settings) -> int:
+        with self.lock:
+            write_json(self.data_dir / "settings.json", settings.to_dict())
+            self.settings = settings
+            self.settings_revision += 1
+            revision = self.settings_revision
+        self.log("Preferências salvas.")
+        return revision
 
-def parse_arguments():
-    """
-    Analisa os argumentos de linha de comando.
-    """
-    parser = argparse.ArgumentParser(description='League of Legends Client Mock')
-    parser.add_argument('-mock', action='store_true', help='Ativar modo de mock da LCU')
-    parser.add_argument('-log', type=str, default='INFO', help='REGULAR, INFO, WARNING, ERROR, NONE')
-    parser.add_argument('-ban', type=str, help='Champions to select, separated by commas')
-    parser.add_argument('-pick', type=str, help='Champions to ban, separated by commas')
-    parser.add_argument('-accept', action='store_true', help='Accept matches automatically')
-    return parser.parse_args()
+    def champion_name(self, champion_id: int) -> str:
+        with self.lock:
+            return next((row["name"] for row in self.catalog["champions"]
+                         if row["id"] == champion_id), f"#{champion_id}")
 
-def set_args_champions_and_accept_matches(args):
-    global selected_ban_champions, selected_pick_champions, accept_matches, champions
-    should_save = False
-    if args.pick:
-        args_champions = args.pick.split(',')
-        temp_champions = []
-        for champion_key in args_champions:
-            champion_key_capitalized = check_and_capitalize_champion(champion_key)
-            if champion_key_capitalized == None:
-                log(LogLevel.ERROR, f"Champion key {champion_key} not found in champions list")
-                continue
-            temp_champions.append(champion_key_capitalized)
-            log(LogLevel.INFO, f"Parsed args pick champion:" + champion_key_capitalized)
-            if temp_champions:
-                selected_pick_champions = temp_champions
-                log(LogLevel.INFO, f"Selected pick champions from args: {selected_pick_champions}")
-                should_save = True
-    if args.ban:
-        args_champions = args.ban.split(',')
-        temp_champions = []
-        for champion_key in args_champions:
-            champion_key_capitalized = check_and_capitalize_champion(champion_key)
-            if champion_key_capitalized == None:
-                log(LogLevel.ERROR, f"Champion key {champion_key} not found in champions list")
-                continue
-            temp_champions.append(champion_key_capitalized)
-            log(LogLevel.INFO, f"Parsed args ban champion:" + champion_key_capitalized)
-            if temp_champions:
-                selected_ban_champions = temp_champions
-                log(LogLevel.INFO, f"Selected ban champions from args: {selected_ban_champions}")
-                should_save = True
-    if args.accept:
-        accept_matches = True
-        should_save = True
+    def champion_portrait(self, champion_id: int) -> bytes | None:
+        with self.lock:
+            champion = next((row for row in self.catalog["champions"]
+                             if row["id"] == champion_id), None)
+            version = self.catalog["version"]
+        if champion is None:
+            return None
+        return self.portraits.get(champion_id, version, champion.get("image"))
 
-    if(should_save):
-        save_persistent_data()
+    def set_connection(self, connected: bool, phase: str | None, detail: str) -> None:
+        with self.lock:
+            new_state = "connected" if connected else "waiting"
+            changed = self.connection != new_state
+            self.connection, self.phase, self.detail = new_state, phase, detail
+        if changed:
+            self.log("Conectado ao cliente do LoL." if connected else
+                     "Conexão perdida; tentando reconectar.")
 
-if __name__ == '__main__':
-    args = parse_arguments()
-    should_mock_lcu = args.mock 
-    set_log_level(parse_str(args.log))
-    fetch_all_champions()
-    set_args_champions_and_accept_matches(args)
-    
+    def snapshot(self) -> dict:
+        with self.lock:
+            return {
+                "app": "gragas-assist",
+                "connection": self.connection,
+                "phase": self.phase,
+                "detail": self.detail,
+                "settings": self.settings.to_dict(),
+                "settings_revision": self.settings_revision,
+                "catalog": self.catalog,
+                "catalog_revision": self.catalog_revision,
+                "catalog_loading": self.catalog_loading,
+                "catalog_status": self.catalog_status,
+                "logs": list(self.logs),
+            }
+
+    def _install_catalog(self, catalog: dict) -> None:
+        with self.lock:
+            self.catalog = catalog
+            self.catalog_revision += 1
+            try:
+                write_json(self.data_dir / "champions-cache.json", catalog)
+            except OSError:
+                self.log("Não foi possível salvar o catálogo; mantido em memória.")
+
+    def refresh_catalog(self) -> bool:
+        with self.lock:
+            if self.catalog_loading or self.stop.is_set():
+                return False
+            self.catalog_loading = True
+            self.catalog_status = "Consultando o Data Dragon…"
+        threading.Thread(target=self._refresh_catalog, daemon=True).start()
+        return True
+
+    def _refresh_catalog(self) -> None:
+        try:
+            catalog = fetch_catalog()
+            if self.stop.is_set():
+                return
+            with self.lock:
+                if len(catalog["champions"]) < len(self.catalog["champions"]):
+                    raise ValueError("Catálogo menor que a lista local.")
+            self._install_catalog(catalog)
+            with self.lock:
+                self.catalog_status = "Catálogo atualizado pelo Data Dragon."
+            self.log(f"Catálogo atualizado: {len(catalog['champions'])} campeões "
+                     f"(Data Dragon {catalog['version']}).")
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            with self.lock:
+                self.catalog_status = "Data Dragon indisponível; usando a lista local."
+            self.log("Data Dragon indisponível; catálogo local preservado.")
+        finally:
+            with self.lock:
+                self.catalog_loading = False
+
+    def try_client_catalog(self, client: LcuClient) -> None:
+        """Use the installed client's champion data if online refresh failed."""
+        with self.lock:
+            if self.catalog_loading or self.catalog_status == "Catálogo atualizado pelo Data Dragon.":
+                return
+        try:
+            summary = client.get(CHAMPION_SUMMARY)
+            if not isinstance(summary, list):
+                return
+            catalog = make_catalog([
+                row for row in summary
+                if isinstance(row, dict)
+                and not str(row.get("alias", "")).startswith("Jade_")
+                and type(row.get("id")) is int
+                and 0 < row["id"] < 60000
+            ], "cliente instalado", "LCU local")
+            # Don't replace a newer complete catalog with an older client list.
+            with self.lock:
+                if (self.catalog_loading or self.catalog_status == "Catálogo atualizado pelo Data Dragon."
+                        or len(catalog["champions"]) < len(self.catalog["champions"])):
+                    return
+                self._install_catalog(catalog)
+                self.catalog_status = "Catálogo obtido do cliente instalado."
+            self.log("Catálogo atualizado a partir do cliente do LoL.")
+        except (LcuError, ValueError, TypeError, KeyError):
+            pass
+
+
+def run_automation(state: AppState) -> None:
+    engine = AutomationEngine(
+        state.get_settings, state.log, state.champion_name,
+        running=lambda: not state.stop.is_set(),
+    )
+    client: LcuClient | None = None
+    client_catalog_checked = False
+    while not state.stop.is_set():
+        try:
+            if client is None:
+                for candidate in discover_credentials():
+                    if state.stop.is_set():
+                        return
+                    try:
+                        possible = LcuClient(candidate)
+                        phase = possible.get(GAMEFLOW)
+                        if isinstance(phase, str) and phase:
+                            client = possible
+                            client_catalog_checked = False
+                            engine.reset()
+                            break
+                    except (LcuError, OSError, ValueError):
+                        continue
+                if client is None:
+                    state.set_connection(False, None,
+                                         "Aguardando o cliente do League of Legends…")
+                    state.stop.wait(2.5)
+                    continue
+            else:
+                phase = client.get(GAMEFLOW)
+            if not isinstance(phase, str) or not phase:
+                raise LcuError("Gameflow não disponível.")
+            state.set_connection(True, phase, "Cliente conectado via LCU.")
+            engine.tick(client, phase)
+            # Don't delay a ready check or an active selection with a catalog request.
+            if not client_catalog_checked and phase in ("None", "Lobby", "Matchmaking"):
+                with state.lock:
+                    loading = state.catalog_loading
+                if not loading:
+                    client_catalog_checked = True
+                    state.try_client_catalog(client)
+        except (LcuError, OSError) as error:
+            if client:
+                state.log(f"LCU: {error}")
+            client = None
+            engine.reset()
+            state.set_connection(False, None, "Cliente desconectado; reconectando…")
+            state.stop.wait(1.5)
+        state.stop.wait(0.5)
+
+
+class LocalServer(ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = os.name != "nt"
+
+    def __init__(self, port: int, state: AppState):
+        self.state = state
+        self.control_token = secrets.token_urlsafe(32)
+        self.page = (ROOT / "index.html").read_text(encoding="utf-8").replace(
+            "__CONTROL_TOKEN__", self.control_token,
+        ).encode("utf-8")
+        super().__init__(("127.0.0.1", port), Handler)
+
+    def server_bind(self):
+        if os.name == "nt" and hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+            self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        super().server_bind()
+
+
+class Handler(BaseHTTPRequestHandler):
+    server: LocalServer
+
+    def log_message(self, *args):
+        # Logs show application events, not repetitive polling requests.
+        pass
+
+    def _reply(self, status: int, data: bytes = b"", content_type="application/json; charset=utf-8",
+               cache_control="no-store"):
+        self.send_response(status)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", cache_control)
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("Content-Security-Policy",
+                         "default-src 'self'; script-src 'self' 'unsafe-inline'; "
+                         "style-src 'self' 'unsafe-inline'; connect-src 'self'; "
+                         "object-src 'none'; frame-ancestors 'none'; base-uri 'none'")
+        self.end_headers()
+        try:
+            self.wfile.write(data)
+        except (ConnectionAbortedError, BrokenPipeError, ConnectionResetError):
+            pass
+
+    def _json(self, status: int, data: dict):
+        self._reply(status, json.dumps(data, ensure_ascii=False).encode("utf-8"))
+
+    def _valid_host(self) -> bool:
+        return self.headers.get("Host") in (
+            f"127.0.0.1:{self.server.server_port}",
+            f"localhost:{self.server.server_port}",
+        )
+
+    def do_GET(self):
+        if not self._valid_host():
+            return self._json(403, {"error": "Host não autorizado."})
+        path = self.path.split("?", 1)[0]
+        if path == "/":
+            return self._reply(200, self.server.page, "text/html; charset=utf-8")
+        if path == "/api/state":
+            return self._json(200, self.server.state.snapshot())
+        icon = re.fullmatch(r"/api/champion-icon/([1-9]\d{0,5})\.png", path)
+        if icon:
+            data = self.server.state.champion_portrait(int(icon.group(1)))
+            if data is not None:
+                return self._reply(200, data, "image/png", "private, max-age=3600")
+            return self._json(404, {"error": "Retrato indisponível."})
+        if path == "/favicon.ico":
+            return self._reply(204)
+        return self._json(404, {"error": "Página não encontrada."})
+
+    def do_POST(self):
+        host = self.headers.get("Host", "")
+        origin = self.headers.get("Origin")
+        token = self.headers.get("X-Gragas-Token", "")
+        if (not self._valid_host()
+                or (origin is not None and origin != f"http://{host}")
+                or not token.isascii()
+                or not secrets.compare_digest(token, self.server.control_token)):
+            return self._json(403, {"error": "Requisição não autorizada."})
+        try:
+            size = int(self.headers.get("Content-Length", "0"))
+            if not 0 < size <= 16384 or self.headers.get_content_type() != "application/json":
+                raise ValueError("Corpo JSON inválido.")
+            body = json.loads(self.rfile.read(size))
+            if not isinstance(body, dict):
+                raise ValueError("Objeto JSON esperado.")
+        except (ValueError, UnicodeError):
+            return self._json(400, {"error": "Corpo JSON inválido."})
+
+        state = self.server.state
+        try:
+            if self.path == "/api/settings":
+                settings = Settings.from_dict(body)
+                revision = state.save_settings(settings)
+                return self._json(200, {"settings": settings.to_dict(), "settings_revision": revision})
+            if self.path == "/api/refresh-champions":
+                started = state.refresh_catalog()
+                return self._json(202, {"started": started})
+            if self.path == "/api/shutdown":
+                state.stop.set()
+                self._json(200, {"stopped": True})
+                threading.Thread(target=self.server.shutdown, daemon=True).start()
+                return
+            return self._json(404, {"error": "Endpoint não encontrado."})
+        except ValueError as error:
+            return self._json(400, {"error": str(error)})
+        except OSError:
+            return self._json(500, {"error": "Não foi possível salvar as preferências."})
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Gragas Assist")
+    parser.add_argument("--port", type=int, default=DEFAULT_PORT)
+    parser.add_argument("--no-browser", action="store_true")
+    parser.add_argument("--data-dir", type=Path, default=ROOT / "data")
+    args = parser.parse_args()
+    if not 0 <= args.port <= 65535:
+        parser.error("Porta inválida.")
+    state = AppState(args.data_dir)
     try:
-        summoner = get_summoner_data()
-    except Exception as e:
-        log(LogLevel.ERROR, f"Error fetching summoner data: {e}")
+        server = LocalServer(args.port, state)
+    except OSError:
+        print(f"Não foi possível abrir a porta {args.port}. "
+              "Verifique se o Gragas Assist já está em execução.", flush=True)
+        return 1
+    url = f"http://127.0.0.1:{server.server_port}"
+    print(f"\nInterface: {url}\nCtrl+C para encerrar.\n", flush=True)
+    worker = threading.Thread(target=run_automation, args=(state,), daemon=True)
+    worker.start()
+    state.refresh_catalog()
+    if not args.no_browser:
+        threading.Thread(target=webbrowser.open, args=(url,), daemon=True).start()
+    try:
+        server.serve_forever(poll_interval=0.2)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        state.stop.set()
+        server.server_close()
+        worker.join(timeout=3)
+        print("Gragas Assist encerrado.", flush=True)
+    return 0
 
-    app.run(debug=False)
+
+if __name__ == "__main__":
+    raise SystemExit(main())

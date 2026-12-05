@@ -1,0 +1,505 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="gragas-token" content="__CONTROL_TOKEN__">
+  <title>Gragas Assist</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      --bg: #11151e;
+      --panel: #1a202c;
+      --raised: #232b39;
+      --border: #303a4a;
+      --text: #eef1f6;
+      --muted: #a4afc1;
+      --accent: #eac07a;
+      --pick: #75d1b5;
+      --ban: #f2a2a5;
+      --focus: #94b8f7;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0; background: var(--bg); color: var(--text);
+      font: 15px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif;
+    }
+    button, input, select { font: inherit; }
+    button { cursor: pointer; }
+    button:disabled, input:disabled, select:disabled { opacity: .55; cursor: not-allowed; }
+    :focus-visible { outline: 2px solid var(--focus); outline-offset: 3px; }
+    .page { max-width: 980px; margin: 0 auto; padding: 32px 24px 25px; }
+    header { display: flex; align-items: center; justify-content: space-between; gap: 18px; flex-wrap: wrap; }
+    .brand { display: flex; align-items: center; gap: 14px; }
+    .monogram {
+      width: 48px; height: 48px; display: grid; place-items: center; border: 1px solid #6c563a;
+      border-radius: 12px; font-weight: 750; letter-spacing: -.06em; color: var(--accent);
+      background: #29271f; font-size: 20px;
+    }
+    h1, h2, h3, p { margin: 0; }
+    h1 { font-size: 24px; letter-spacing: -.04em; font-weight: 680; }
+    h2 { font-size: 17px; font-weight: 650; }
+    .subtle { color: var(--muted); font-size: 13px; }
+    .pill { display: inline-flex; align-items: center; gap: 7px; white-space: nowrap; padding: 6px 11px;
+      border-radius: 999px; border: 1px solid var(--border); color: var(--muted); font-size: 12px; }
+    .dot { width: 8px; height: 8px; border-radius: 50%; background: #d1ac5a; flex: none; }
+    .pill[data-state="connected"] { color: var(--pick); border-color: #31594f; background: #1a302c; }
+    .pill[data-state="connected"] .dot { background: var(--pick); }
+    .pill[data-state="offline"] .dot { background: var(--ban); }
+    .status-bar {
+      margin: 24px 0; display: flex; align-items: center; justify-content: space-between;
+      gap: 12px; flex-wrap: wrap; border: 1px solid var(--border); border-radius: 12px;
+      padding: 12px 16px; background: #171c26;
+    }
+    .status-label { font-size: 12px; color: var(--muted); }
+    .phase { font-weight: 620; }
+    .section-head { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; flex-wrap: wrap; margin-bottom: 12px; }
+    fieldset { padding: 0; margin: 0; border: 0; min-width: 0; }
+    legend { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0,0,0,0); }
+    .toggles { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; margin-bottom: 24px; }
+    .toggle {
+      display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 16px;
+      background: var(--panel); border: 1px solid var(--border); border-radius: 13px; cursor: pointer;
+    }
+    .toggle:has(input:checked) { border-color: #6f5c3d; }
+    .toggle strong { display: block; font-size: 14px; line-height: 1.3; margin-bottom: 4px; }
+    .toggle span { display: block; }
+    .switch {
+      appearance: none; width: 42px; height: 24px; border: 1px solid #495468; border-radius: 20px;
+      background: #343e4d; position: relative; flex: none; margin: 0; cursor: pointer;
+    }
+    .switch::before { content: ""; position: absolute; width: 16px; height: 16px; border-radius: 50%;
+      left: 3px; top: 3px; background: #a9b3c3; transition: transform .15s ease; }
+    .switch:checked { border-color: #b58c4d; background: #836638; }
+    .switch:checked::before { transform: translateX(18px); background: #fff2d9; }
+    .columns { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; }
+    .panel { border: 1px solid var(--border); border-radius: 15px; background: var(--panel); padding: 19px; min-width: 0; }
+    .panel-header { display: flex; align-items: flex-start; justify-content: space-between; gap: 10px; margin-bottom: 18px; }
+    .kind { font-size: 12px; font-weight: 650; color: var(--pick); letter-spacing: .06em; text-transform: uppercase; }
+    .ban .kind { color: var(--ban); }
+    .priority-row { display: grid; grid-template-columns: 32px 60px minmax(0, 1fr); align-items: center; gap: 10px; margin-bottom: 13px; }
+    .rank { width: 32px; height: 32px; border-radius: 9px; display: grid; place-items: center;
+      background: #26313d; color: var(--muted); font-weight: 650; font-size: 13px; }
+    .rank.first { background: #263d38; color: var(--pick); }
+    .ban .rank.first { background: #3c2b34; color: var(--ban); }
+    .champion-portrait {
+      width: 100%; aspect-ratio: 1; position: relative; display: grid; place-items: center;
+      overflow: hidden; border: 1px solid #394457; border-radius: 10px; background: #111722;
+      color: var(--muted); font-size: 16px; font-weight: 650; letter-spacing: .01em;
+    }
+    .champion-portrait[data-selected="true"] { border-color: #4b776c; }
+    .ban .champion-portrait[data-selected="true"] { border-color: #86545d; }
+    .champion-portrait img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; }
+    .slot { min-width: 0; }
+    .slot label { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 3px 6px;
+      font-size: 12px; color: var(--muted); margin-bottom: 5px; }
+    .slot label span { color: var(--pick); font-size: 11px; }
+    select { width: 100%; display: block; color: var(--text); background: #111722; border: 1px solid #394457;
+      border-radius: 9px; padding: 10px 12px; min-width: 0; }
+    select option:disabled { color: #7b8696; }
+    .note { margin-top: 18px; padding-top: 14px; border-top: 1px solid var(--border); color: var(--muted); font-size: 12px; }
+    .note strong { color: var(--text); }
+    .warning { margin-top: 12px; color: #f3cf8b; background: #312a20; border: 1px solid #635036;
+      padding: 10px 13px; border-radius: 9px; font-size: 13px; }
+    .catalog {
+      display: flex; justify-content: space-between; align-items: center; gap: 14px; flex-wrap: wrap; margin-top: 16px;
+      padding: 13px 16px; background: #171c26; border: 1px solid var(--border); border-radius: 11px;
+    }
+    .catalog strong { font-weight: 600; font-size: 13px; }
+    .button { border: 1px solid var(--border); background: var(--raised); color: var(--text);
+      padding: 8px 13px; border-radius: 9px; white-space: nowrap; font-size: 13px; }
+    .button:hover:not(:disabled) { background: #303b4c; }
+    .activity { margin-top: 24px; }
+    .logs { margin: 0; padding: 0; list-style: none; max-height: 210px; overflow-y: auto; }
+    .logs li { display: grid; grid-template-columns: 65px minmax(0, 1fr); gap: 12px;
+      padding: 9px 0; border-bottom: 1px solid var(--border); font-size: 13px; }
+    .logs li:last-child { border: 0; }
+    .logs time { color: var(--muted); font-variant-numeric: tabular-nums; }
+    footer { margin-top: 22px; display: flex; justify-content: space-between; align-items: center; gap: 14px; }
+    footer p { max-width: 650px; }
+    .save-status { color: var(--muted); font-size: 12px; }
+    .save-status[data-error="true"] { color: var(--ban); }
+    [hidden] { display: none !important; }
+    @media (max-width: 720px) {
+      .page { padding: 22px 15px; }
+      .columns, .toggles { grid-template-columns: 1fr; gap: 9px; }
+      .toggle { padding: 12px 14px; }
+      .panel { padding: 16px; }
+      .priority-row { grid-template-columns: 28px 54px minmax(0, 1fr); gap: 8px; }
+      .rank { width: 28px; height: 28px; }
+      footer { align-items: flex-start; flex-direction: column; }
+    }
+    @media (prefers-reduced-motion: reduce) { .switch::before { transition: none; } }
+  </style>
+</head>
+<body>
+<main class="page">
+  <header>
+    <div class="brand">
+      <div class="monogram" aria-hidden="true">GA</div>
+      <div>
+        <h1>Gragas Assist</h1>
+        <p class="subtle">Seu assistente de fila e seleção de campeões</p>
+      </div>
+    </div>
+    <div id="connection" class="pill" data-state="waiting" role="status">
+      <span class="dot" aria-hidden="true"></span><span id="connection-text">Conectando ao app…</span>
+    </div>
+  </header>
+
+  <section class="status-bar" aria-label="Estado do cliente">
+    <div>
+      <p class="status-label">Estado do League Client</p>
+      <p class="phase" id="phase">Aguardando</p>
+    </div>
+    <p id="detail" class="subtle">Iniciando o assistente local…</p>
+  </section>
+
+  <fieldset id="controls" disabled>
+    <legend>Configurações de automação</legend>
+    <div class="section-head">
+      <h2>Automações</h2>
+      <span class="save-status" id="save-status" aria-live="polite">Carregando preferências…</span>
+    </div>
+    <div class="toggles">
+      <label class="toggle">
+        <span><strong>Aceitar partida</strong><span class="subtle">Confirma o ready check</span></span>
+        <input class="switch" type="checkbox" id="auto_accept" aria-label="Aceitar partida automaticamente">
+      </label>
+      <label class="toggle">
+        <span><strong>Pick automático</strong><span class="subtle">Mostra e confirma seu pick</span></span>
+        <input class="switch" type="checkbox" id="auto_pick" aria-label="Pick automático">
+      </label>
+      <label class="toggle">
+        <span><strong>Ban automático</strong><span class="subtle">Confirma o ban no seu turno</span></span>
+        <input class="switch" type="checkbox" id="auto_ban" aria-label="Ban automático">
+      </label>
+    </div>
+
+    <div class="section-head">
+      <h2>Ordem de preferência</h2>
+      <span class="subtle">A primeira opção disponível será usada.</span>
+    </div>
+    <div class="columns">
+      <section class="panel pick" aria-labelledby="pick-title">
+        <div class="panel-header">
+          <div><div class="kind">Pick</div><h2 id="pick-title">Campeões para jogar</h2></div>
+          <span class="pill">Até 3</span>
+        </div>
+        <div class="priority-row">
+          <div class="rank first">01</div>
+          <div class="champion-portrait" id="pick-0-portrait" aria-hidden="true"><span>—</span></div>
+          <div class="slot"><label for="pick-0">Principal <span>Mostrado aos aliados</span></label>
+            <select id="pick-0" data-group="picks"><option value="0">Não definido</option></select></div>
+        </div>
+        <div class="priority-row">
+          <div class="rank">02</div>
+          <div class="champion-portrait" id="pick-1-portrait" aria-hidden="true"><span>—</span></div>
+          <div class="slot"><label for="pick-1">Segunda opção</label>
+            <select id="pick-1" data-group="picks"><option value="0">Não definido</option></select></div>
+        </div>
+        <div class="priority-row">
+          <div class="rank">03</div>
+          <div class="champion-portrait" id="pick-2-portrait" aria-hidden="true"><span>—</span></div>
+          <div class="slot"><label for="pick-2">Terceira opção</label>
+            <select id="pick-2" data-group="picks"><option value="0">Não definido</option></select></div>
+        </div>
+        <p class="note"><strong>Pré-seleção:</strong> o primeiro campeão será mostrado na fase de declaração.
+          O assistente só confirma o pick quando for a sua vez.</p>
+      </section>
+
+      <section class="panel ban" aria-labelledby="ban-title">
+        <div class="panel-header">
+          <div><div class="kind">Ban</div><h2 id="ban-title">Campeões para banir</h2></div>
+          <span class="pill">Até 3</span>
+        </div>
+        <div class="priority-row">
+          <div class="rank first">01</div>
+          <div class="champion-portrait" id="ban-0-portrait" aria-hidden="true"><span>—</span></div>
+          <div class="slot"><label for="ban-0">Principal</label>
+            <select id="ban-0" data-group="bans"><option value="0">Não definido</option></select></div>
+        </div>
+        <div class="priority-row">
+          <div class="rank">02</div>
+          <div class="champion-portrait" id="ban-1-portrait" aria-hidden="true"><span>—</span></div>
+          <div class="slot"><label for="ban-1">Segunda opção</label>
+            <select id="ban-1" data-group="bans"><option value="0">Não definido</option></select></div>
+        </div>
+        <div class="priority-row">
+          <div class="rank">03</div>
+          <div class="champion-portrait" id="ban-2-portrait" aria-hidden="true"><span>—</span></div>
+          <div class="slot"><label for="ban-2">Terceira opção</label>
+            <select id="ban-2" data-group="bans"><option value="0">Não definido</option></select></div>
+        </div>
+        <p class="note"><strong>Proteção:</strong> ignora campeões indisponíveis, intenções dos aliados e suas próprias
+          preferências de pick quando o pick automático está ligado.</p>
+      </section>
+    </div>
+    <p class="warning" id="conflict" hidden></p>
+  </fieldset>
+  <div class="catalog">
+    <div>
+      <strong id="catalog-count">Carregando catálogo…</strong>
+      <p id="catalog-meta" class="subtle">Os seletores incluem todos os campeões do modo padrão.</p>
+      <p id="catalog-status" class="subtle"></p>
+    </div>
+    <button id="refresh" type="button" class="button" disabled>Atualizar lista</button>
+  </div>
+
+  <section class="activity" aria-labelledby="activity-title">
+    <div class="section-head"><h2 id="activity-title">Atividade recente</h2><span class="subtle">Últimas ações locais</span></div>
+    <div class="panel" style="padding-block: 8px;">
+      <ul id="logs" class="logs"><li><time>—</time><span>Iniciando…</span></li></ul>
+    </div>
+  </section>
+
+  <footer>
+    <p class="subtle">As preferências são salvas neste computador. Se nenhum campeão escolhido estiver disponível,
+      nenhuma ação será executada. A LCU não é uma API oficialmente suportada pela Riot; utilize a automação por sua conta e risco.</p>
+    <button type="button" id="shutdown" class="button" disabled>Encerrar aplicativo</button>
+  </footer>
+</main>
+<script>
+  "use strict";
+  const $ = id => document.getElementById(id);
+  const token = document.querySelector('meta[name="gragas-token"]').content;
+  const picks = [0, 1, 2].map(i => $("pick-" + i));
+  const bans = [0, 1, 2].map(i => $("ban-" + i));
+  const toggles = ["auto_accept", "auto_pick", "auto_ban"];
+  let initialized = false, stopped = false, polling = false;
+  let revision = -1, champions = [], championNames = new Map();
+  let portraitCatalogKey = "";
+  let confirmed = null, confirmedRevision = -1, pending = null, saving = false, lastLogs = "";
+  let refreshRequested = false;
+  const phases = {
+    None: "Fora da fila", Lobby: "No saguão", Matchmaking: "Buscando partida",
+    ReadyCheck: "Partida encontrada", ChampSelect: "Seleção de campeões",
+    GameStart: "Iniciando partida", InProgress: "Em partida",
+    Reconnect: "Reconectando à partida", WaitingForStats: "Aguardando resultados",
+    PreEndOfGame: "Fim de partida", EndOfGame: "Pós-partida"
+  };
+
+  async function post(path, body = {}) {
+    const response = await fetch(path, {
+      method: "POST", headers: {"Content-Type": "application/json", "X-Gragas-Token": token},
+      body: JSON.stringify(body),
+    });
+    const result = await response.json();
+    if (!response.ok) throw new Error(result.error || "Falha na requisição.");
+    return result;
+  }
+
+  function readForm() {
+    const result = Object.fromEntries(toggles.map(key => [key, $(key).checked]));
+    result.picks = picks.map(select => Number(select.value) || 0);
+    result.bans = bans.map(select => Number(select.value) || 0);
+    return result;
+  }
+
+  function setValue(select, id) {
+    if (!Array.from(select.options).some(option => option.value === String(id))) {
+      select.add(new Option(championNames.get(id) || ("Campeão #" + id), String(id)));
+    }
+    select.value = String(id);
+  }
+
+  function applySettings(settings) {
+    toggles.forEach(key => { $(key).checked = settings[key]; });
+    picks.forEach((select, i) => setValue(select, settings.picks[i]));
+    bans.forEach((select, i) => setValue(select, settings.bans[i]));
+    updateChoices();
+  }
+
+  function populateCatalog(catalog, settings, catalogRevision) {
+    champions = catalog.champions.slice().sort((a, b) => a.name.localeCompare(b.name, "pt-BR"));
+    championNames = new Map(champions.map(champion => [champion.id, champion.name]));
+    portraitCatalogKey = catalog.version + ":" + catalogRevision;
+    for (const select of [...picks, ...bans]) {
+      const options = document.createDocumentFragment();
+      options.append(new Option("Não definido", "0"));
+      champions.forEach(champion => options.append(new Option(champion.name, String(champion.id))));
+      select.replaceChildren(options);
+    }
+    $("catalog-count").textContent = champions.length + " campeões disponíveis";
+    $("catalog-meta").textContent = catalog.source + " · " + catalog.version;
+    applySettings(settings);
+  }
+
+  function updatePortrait(select) {
+    const frame = $(select.id + "-portrait");
+    const id = Number(select.value) || 0;
+    const name = championNames.get(id);
+    const key = portraitCatalogKey + "/" + id;
+    if (frame.dataset.portraitKey === key) return;
+    frame.dataset.portraitKey = key;
+    frame.dataset.selected = String(id > 0);
+    frame.title = name || (id ? "Campeão #" + id : "Nenhum campeão selecionado");
+    const fallback = document.createElement("span");
+    fallback.textContent = name
+      ? name.split(/\s+/).slice(0, 2).map(word => word[0]).join("").toUpperCase()
+      : (id ? "?" : "—");
+    frame.replaceChildren(fallback);
+    if (!id || !name) return;
+
+    const image = document.createElement("img");
+    image.alt = "";
+    image.decoding = "async";
+    image.hidden = true;
+    image.addEventListener("load", () => {
+      if (frame.dataset.portraitKey !== key) return;
+      image.hidden = false;
+      fallback.hidden = true;
+    });
+    image.addEventListener("error", () => {
+      if (frame.dataset.portraitKey !== key) return;
+      frame.title = name + " — retrato indisponível";
+      image.hidden = true;
+      fallback.hidden = false;
+    });
+    image.src = "/api/champion-icon/" + id + ".png?v=" + encodeURIComponent(portraitCatalogKey);
+    frame.append(image);
+  }
+
+  function updateChoices() {
+    for (const group of [picks, bans]) {
+      for (const select of group) {
+        const other = new Set(group.filter(element => element !== select).map(element => element.value));
+        for (const option of select.options) {
+          option.disabled = option.value !== "0" && other.has(option.value);
+        }
+        updatePortrait(select);
+      }
+    }
+    const form = readForm();
+    const overlap = form.bans.filter(id => id && form.picks.includes(id));
+    $("conflict").hidden = !(form.auto_pick && overlap.length);
+    if (!$("conflict").hidden) {
+      $("conflict").textContent = overlap.map(id => championNames.get(id) || "#" + id).join(", ") +
+        " será ignorado nos bans enquanto estiver entre suas preferências de pick.";
+    }
+  }
+
+  function saveStatus(message, error = false) {
+    $("save-status").textContent = message;
+    $("save-status").dataset.error = String(error);
+  }
+
+  async function saveChanges() {
+    if (!initialized || stopped) return;
+    updateChoices();
+    pending = readForm();
+    saveStatus("Salvando…");
+    if (saving) return;
+    saving = true;
+    while (pending) {
+      const next = pending;
+      pending = null;
+      try {
+        const result = await post("/api/settings", next);
+        confirmed = result.settings;
+        confirmedRevision = result.settings_revision;
+        if (!pending) saveStatus("Salvo automaticamente");
+      } catch (error) {
+        if (!pending && confirmed) applySettings(confirmed);
+        saveStatus("Não foi salvo: " + error.message, true);
+      }
+    }
+    saving = false;
+  }
+
+  function renderLogs(entries) {
+    const signature = JSON.stringify(entries);
+    if (signature === lastLogs) return;
+    lastLogs = signature;
+    const fragment = document.createDocumentFragment();
+    for (const entry of entries.slice().reverse()) {
+      const li = document.createElement("li");
+      const time = document.createElement("time");
+      const message = document.createElement("span");
+      time.textContent = entry.time;
+      message.textContent = entry.message;
+      li.append(time, message);
+      fragment.append(li);
+    }
+    $("logs").replaceChildren(fragment);
+  }
+
+  function render(data) {
+    if (!initialized || revision !== data.catalog_revision) {
+      const settings = initialized ? readForm() : data.settings;
+      populateCatalog(data.catalog, settings, data.catalog_revision);
+      revision = data.catalog_revision;
+    }
+    if (!initialized) {
+      confirmed = data.settings;
+      confirmedRevision = data.settings_revision;
+      initialized = true;
+      saveStatus("Salvo automaticamente");
+    } else if (!saving && !pending && data.settings_revision > confirmedRevision) {
+      confirmed = data.settings;
+      confirmedRevision = data.settings_revision;
+      applySettings(confirmed);
+      saveStatus("Preferências sincronizadas");
+    }
+    $("controls").disabled = false;
+    $("shutdown").disabled = false;
+    $("connection").dataset.state = data.connection;
+    $("connection-text").textContent = data.connection === "connected" ? "Cliente conectado" : "Aguardando cliente";
+    $("phase").textContent = data.phase ? (phases[data.phase] || data.phase) : "Cliente fechado";
+    $("detail").textContent = data.detail;
+    $("catalog-status").textContent = data.catalog_status;
+    $("refresh").disabled = data.catalog_loading || refreshRequested;
+    $("refresh").textContent = data.catalog_loading ? "Atualizando…" : "Atualizar lista";
+    renderLogs(data.logs);
+  }
+
+  async function poll() {
+    if (polling || stopped) return;
+    polling = true;
+    try {
+      const response = await fetch("/api/state", {cache: "no-store"});
+      if (!response.ok) throw new Error("App indisponível");
+      render(await response.json());
+    } catch (_) {
+      $("connection").dataset.state = "offline";
+      $("connection-text").textContent = "App desconectado";
+      $("phase").textContent = "Sem conexão";
+      $("detail").textContent = "Verifique o terminal ou inicie novamente pelo start.bat.";
+      $("controls").disabled = true;
+      $("refresh").disabled = true;
+      $("shutdown").disabled = true;
+    } finally { polling = false; }
+  }
+
+  [...picks, ...bans, ...toggles.map($)].forEach(element => {
+    element.addEventListener("change", saveChanges);
+  });
+  $("refresh").addEventListener("click", async () => {
+    refreshRequested = true;
+    $("refresh").disabled = true;
+    try { await post("/api/refresh-champions"); }
+    catch (error) { $("catalog-status").textContent = error.message; }
+    finally { refreshRequested = false; await poll(); }
+  });
+  $("shutdown").addEventListener("click", async () => {
+    if (!confirm("Encerrar o Gragas Assist e interromper todas as automações?")) return;
+    $("shutdown").disabled = true;
+    try {
+      await post("/api/shutdown");
+      stopped = true;
+      $("controls").disabled = true;
+      $("refresh").disabled = true;
+      $("connection").dataset.state = "offline";
+      $("connection-text").textContent = "Aplicativo encerrado";
+      $("phase").textContent = "Automações desligadas";
+      $("detail").textContent = "Pode fechar esta página.";
+    } catch (error) {
+      $("detail").textContent = error.message;
+      $("shutdown").disabled = false;
+    }
+  });
+  poll();
+  setInterval(poll, 1200);
+</script>
+</body>
+</html>

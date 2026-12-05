@@ -1,4 +1,11 @@
-/static
-/__pycache__
-*.json
-*.env
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+data/
+*.log
+
+# Local instructions and packaged releases
+/AGENTS.md
+/GragasAssist-*.zip
