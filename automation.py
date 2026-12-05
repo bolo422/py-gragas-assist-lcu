@@ -7,7 +7,10 @@ import time
 from dataclasses import dataclass
 from typing import Callable
 
-from lcu import BANNABLE, CHAMP_SELECT, PICKABLE, READY_CHECK, LcuHttpError
+from lcu import (
+    BANNABLE, CHAMP_SELECT, DISABLED, GRID_CHAMPIONS, PICKABLE, READY_CHECK,
+    LcuHttpError,
+)
 
 
 ACTION_DELAY_MIN_SECONDS = 3.0
@@ -120,6 +123,27 @@ def _ally_pick_ids(session: dict, actions: list[dict]) -> set[int] | None:
     return protected
 
 
+def _banned_ids(session: dict, actions: list[dict]) -> set[int]:
+    bans = session.get("bans")
+    bans = bans if isinstance(bans, dict) else {}
+    return _ids(bans.get("myTeamBans")) | _ids(bans.get("theirTeamBans")) | {
+        _positive_id(action.get("championId")) for action in actions
+        if action.get("type") == "ban" and action.get("completed") is True
+    }
+
+
+def _picked_ids(session: dict, actions: list[dict], local_cell: int) -> set[int]:
+    picked = {
+        _positive_id(action.get("championId")) for action in actions
+        if action.get("type") == "pick" and action.get("completed") is True
+        and action.get("actorCellId") != local_cell
+    }
+    for player in _team(session, "myTeam") + _team(session, "theirTeam"):
+        if player.get("cellId") != local_cell:
+            picked.add(_positive_id(player.get("championId")))
+    return picked
+
+
 def _available_choice(priorities, allowed: set[int], blocked: set[int]) -> int | None:
     return next((champion for champion in priorities
                  if champion > 0 and champion in allowed and champion not in blocked), None)
@@ -155,6 +179,7 @@ class AutomationEngine:
         self._pending: _PendingAction | None = None
         self._pending_seen = False
         self._last_config: Settings | None = None
+        self._ban_selection_attempts: dict[int, set[int]] = {}
 
     def _reset_draft(self) -> None:
         self.hovered.clear()
@@ -163,6 +188,7 @@ class AutomationEngine:
         self.message_at.clear()
         self.draft_phase = None
         self._pending = None
+        self._ban_selection_attempts.clear()
 
     def _notice(self, key: tuple, message: str, cooldown: float = 8.0) -> None:
         now = self.clock()
@@ -182,7 +208,17 @@ class AutomationEngine:
 
     def _allowed(self, api, path: str) -> set[int] | None:
         result = self._read(api, path)
-        return _ids(result) if isinstance(result, list) else None
+        if not isinstance(result, list):
+            return None
+        ids = _ids(result)
+        if path in (BANNABLE, DISABLED):
+            # Be tolerant of numeric strings in the ban availability response.
+            ids.update(
+                int(value) for value in result
+                if isinstance(value, str) and value.isascii() and value.isdigit()
+                and len(value) <= 6 and int(value) > 0
+            )
+        return ids
 
     def _wait_for_action(self, config: Settings, key: tuple, label: str) -> bool:
         """Schedule once for an eligible action; never sleep in the polling loop."""
@@ -231,6 +267,7 @@ class AutomationEngine:
         config = self.settings()
         if config != self._last_config:
             self._pending = None
+            self._ban_selection_attempts.clear()
             self._last_config = config
         self._pending_seen = False
         try:
@@ -288,21 +325,8 @@ class AutomationEngine:
             and a.get("id") >= 0
             and a.get("completed") is False
         ]
-        bans = session.get("bans")
-        bans = bans if isinstance(bans, dict) else {}
-        blocked_bans = _ids(bans.get("myTeamBans")) | _ids(bans.get("theirTeamBans"))
-        blocked_bans |= {
-            _positive_id(a.get("championId")) for a in actions
-            if a.get("type") == "ban" and a.get("completed") is True
-        }
-        picked = {
-            _positive_id(a.get("championId")) for a in actions
-            if a.get("type") == "pick" and a.get("completed") is True
-            and a.get("actorCellId") != local_cell
-        }
-        for player in _team(session, "myTeam") + _team(session, "theirTeam"):
-            if player.get("cellId") != local_cell:
-                picked.add(_positive_id(player.get("championId")))
+        blocked_bans = _banned_ids(session, actions)
+        picked = _picked_ids(session, actions, local_cell)
         blocked_picks = blocked_bans | (set() if session.get("allowDuplicatePicks") is True else picked)
 
         # Planning is the declaration/hover window, before banning starts.
@@ -377,34 +401,13 @@ class AutomationEngine:
         if not self._wait_for_action(config, key, label):
             return
         allowed = self._allowed(api, endpoint)
+        if endpoint == BANNABLE:
+            self._complete_ban(api, config, action, priorities, allowed, blocked, key)
+            return
         if allowed is None:
             self._notice(("availability", endpoint),
                          f"{label}: não foi possível confirmar os campeões disponíveis.")
             return
-        if endpoint == BANNABLE:
-            # A teammate can change the declared champion while the availability
-            # request is in flight. Read the session again just before banning.
-            latest = self._read(api, CHAMP_SELECT)
-            if not isinstance(latest, dict):
-                return
-            if self.draft_id and latest.get("gameId") != self.draft_id:
-                return
-            latest_actions = _actions(latest)
-            latest_cell = latest.get("localPlayerCellId")
-            if latest_cell != action.get("actorCellId") or not any(
-                candidate.get("id") == action_id
-                and candidate.get("actorCellId") == latest_cell
-                and candidate.get("type") == "ban"
-                and candidate.get("isInProgress") is True
-                and candidate.get("completed") is False
-                for candidate in latest_actions
-            ):
-                return
-            latest_intents = _ally_pick_ids(latest, latest_actions)
-            if latest_intents is None:
-                self._notice(("ally-intents",), "Banimento: aguardando intenções dos aliados.")
-                return
-            blocked = blocked | latest_intents
         champion = _available_choice(priorities, allowed, blocked)
         if champion is None:
             self._notice(("no-choice", action_id),
@@ -415,3 +418,139 @@ class AutomationEngine:
                        {"championId": champion, "completed": True}):
             self.completed.add(action_id)
             self.log(f"{label} confirmado: {self.champion_name(champion)}.")
+
+    def _fresh_ban(self, api, config, action, blocked):
+        """Revalidate the local ban action and all protected champions."""
+        latest = self._read(api, CHAMP_SELECT)
+        if not isinstance(latest, dict):
+            return None
+        if self.draft_id and latest.get("gameId") != self.draft_id:
+            return None
+        timer = latest.get("timer")
+        if not isinstance(timer, dict) or timer.get("phase") not in ("BAN_PICK", "BAN", "PICK"):
+            return None
+        actions = _actions(latest)
+        local_cell = latest.get("localPlayerCellId")
+        if local_cell != action.get("actorCellId"):
+            return None
+        current = next((
+            candidate for candidate in actions
+            if candidate.get("id") == action["id"]
+            and candidate.get("actorCellId") == local_cell
+            and candidate.get("type") == "ban"
+            and candidate.get("isInProgress") is True
+            and candidate.get("completed") is False
+        ), None)
+        if current is None:
+            return None
+        intents = _ally_pick_ids(latest, actions)
+        if intents is None:
+            self._notice(("ally-intents",), "Banimento: aguardando intenções dos aliados.")
+            return None
+        protected = set(config.picks) if config.auto_pick else set()
+        return current, (
+            blocked | _banned_ids(latest, actions)
+            | _picked_ids(latest, actions, local_cell) | intents | protected
+        )
+
+    def _grid_blocks_ban(self, api, champion: int) -> bool:
+        # The per-champion grid exposes disabled/selection state independently
+        # of the bannable-ID list. Missing metadata cannot authorize a final
+        # ban, but an unfinished selection can still be validated by the client.
+        grid = self._read(api, f"{GRID_CHAMPIONS}/{champion}")
+        if not isinstance(grid, dict):
+            return False
+        if grid.get("id") not in (None, champion, str(champion)):
+            return False
+        if grid.get("disabled") is True:
+            return True
+        status = grid.get("selectionStatus")
+        return isinstance(status, dict) and any(
+            status.get(field) is True
+            for field in ("isBanned", "pickedByOtherOrBanned", "pickIntented")
+        )
+
+    def _confirm_ban(self, api, config, key, action_id: int, champion: int) -> None:
+        if self._write(api, config, key, "PATCH",
+                       f"{CHAMP_SELECT}/actions/{action_id}",
+                       {"championId": champion, "completed": True}):
+            self.completed.add(action_id)
+            self.log(f"Banimento confirmado: {self.champion_name(champion)}.")
+
+    def _complete_ban(self, api, config, action, priorities, allowed, blocked, key) -> None:
+        action_id = action["id"]
+        fresh = self._fresh_ban(api, config, action, blocked)
+        if fresh is None:
+            return
+        current, blocked = fresh
+        selected = _positive_id(current.get("championId"))
+        if selected and selected not in priorities:
+            self._notice(("manual-ban", action_id),
+                         "Banimento: seleção manual fora das preferências; confirme-a manualmente.")
+            return
+
+        # Preserve a configured option already selected in the client.
+        # When the list is accurate, the regular one-request ban still works.
+        if selected and selected not in blocked and selected in (allowed or set()):
+            self._confirm_ban(api, config, key, action_id, selected)
+            return
+        if not selected or selected in blocked:
+            champion = _available_choice(priorities, allowed or set(), blocked)
+            if champion is not None:
+                self._confirm_ban(api, config, key, action_id, champion)
+                return
+
+        remaining = [champion for champion in priorities if champion > 0 and champion not in blocked]
+        if not remaining:
+            self._notice(("no-choice", action_id),
+                         "Banimento: preferências já banidas, escolhidas ou protegidas pelos pré-picks.")
+            return
+
+        # The bannable list may not match the selectable options in the
+        # session, particularly before the player has selected one. Treat a
+        # missing/nonmatching list as inconclusive; let the client validate an
+        # unfinished selection before confirming it on a later tick.
+        count = str(len(allowed)) if allowed is not None else "indisponível"
+        self._notice(("ban-list", action_id),
+                     f"Banimento: lista da LCU sem opção livre ({count} IDs); verificando pré-seleção.")
+        blocked = blocked | (self._allowed(api, DISABLED) or set())
+
+        if selected in remaining and selected not in blocked:
+            # A manually selected or previously staged preference is only
+            # confirmed after the session itself reports that exact selection.
+            if not self._grid_blocks_ban(api, selected):
+                latest = self._fresh_ban(api, config, action, blocked)
+                if latest is not None:
+                    latest_action, latest_blocked = latest
+                    if latest_action.get("championId") == selected and selected not in latest_blocked:
+                        self._confirm_ban(api, config, key, action_id, selected)
+                return
+            blocked = blocked | {selected}
+
+        attempted = self._ban_selection_attempts.setdefault(action_id, set())
+        for champion in remaining:
+            if champion in blocked or champion in attempted or self._grid_blocks_ban(api, champion):
+                continue
+            latest = self._fresh_ban(api, config, action, blocked)
+            if latest is None:
+                return
+            latest_action, latest_blocked = latest
+            if champion in latest_blocked:
+                blocked = latest_blocked
+                continue
+            if _positive_id(latest_action.get("championId")) != selected:
+                # The user changed the selection while we were reading the grid.
+                return
+            previous_attempt = self.retry_at.get(key)
+            sent = self._write(api, config, key, "PATCH",
+                               f"{CHAMP_SELECT}/actions/{action_id}",
+                               {"championId": champion, "completed": False})
+            if self.retry_at.get(key) != previous_attempt:
+                attempted.add(champion)
+            if sent:
+                self.log(f"Banimento pré-selecionado: {self.champion_name(champion)}.")
+            # Every request, including selection and later confirmation, has
+            # its own scheduled delay. The next tick must observe the result.
+            return
+        self._notice(("no-choice", action_id),
+                     "Banimento: nenhuma preferência segura selecionável; escolha manualmente.")

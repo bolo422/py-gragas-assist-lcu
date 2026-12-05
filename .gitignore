@@ -9,3 +9,4 @@ data/
 # Local instructions and packaged releases
 /AGENTS.md
 /GragasAssist-*.zip
+/.gragas-update-*/

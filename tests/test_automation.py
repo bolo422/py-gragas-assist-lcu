@@ -3,7 +3,7 @@ from dataclasses import replace
 from unittest.mock import Mock, patch
 
 from automation import AutomationEngine, Settings, sample_action_delay
-from lcu import BANNABLE, CHAMP_SELECT, PICKABLE, READY_CHECK, LcuHttpError
+from lcu import BANNABLE, CHAMP_SELECT, DISABLED, GRID_CHAMPIONS, PICKABLE, READY_CHECK, LcuHttpError
 
 
 def action(action_id, kind="pick", cell=0, active=True, completed=False, champion=0):
@@ -197,6 +197,106 @@ class AutomationTests(unittest.TestCase):
         })
         self.engine.tick(api, "ChampSelect")
         self.assert_patch(api, 3, 777)
+
+    def test_ban_selects_before_confirmation_when_bannable_list_is_empty(self):
+        # Regression: Poppy was hovered correctly, but selecting Zed was
+        # previously left to the user despite all three ban preferences.
+        self.config = replace(self.config, picks=(78, 0, 0), bans=(238, 17, 157))
+        session = draft(action(3, "ban"), action(4, active=False, champion=78),
+                        team=[{"cellId": 0, "championPickIntent": 78}])
+        api = FakeApi({
+            CHAMP_SELECT: session,
+            BANNABLE: [],
+            DISABLED: [],
+            f"{GRID_CHAMPIONS}/238": {
+                "id": 238, "disabled": False, "selectionStatus": {"isBanned": False},
+            },
+        })
+        self.engine.tick(api, "ChampSelect")
+        self.assert_patch(api, 3, 238, completed=False)
+        # The client now exposes the same selection it would have exposed
+        # after the player manually clicked the champion.
+        session["actions"][0][0]["championId"] = 238
+        api.responses[BANNABLE] = [238]
+        self.now = 1.1
+        self.engine.tick(api, "ChampSelect")
+        self.assertEqual(api.writes[-1], (
+            "PATCH", CHAMP_SELECT + "/actions/3", {"championId": 238, "completed": True},
+        ))
+        self.assertEqual(len(api.writes), 2)
+
+    def test_ban_handles_nonmatching_or_string_availability(self):
+        api = FakeApi({CHAMP_SELECT: draft(action(3, "ban")), BANNABLE: [1, 2]})
+        self.engine.tick(api, "ChampSelect")
+        self.assert_patch(api, 3, 157, completed=False)
+        self.engine.reset()
+        api.writes.clear()
+        api.responses[BANNABLE] = ["157", "777", "238"]
+        self.engine.tick(api, "ChampSelect")
+        self.assert_patch(api, 3, 157)
+
+    def test_ban_can_confirm_selected_preference_despite_empty_list(self):
+        api = FakeApi({
+            CHAMP_SELECT: draft(action(3, "ban", champion=157)),
+            BANNABLE: [],
+        })
+        self.engine.tick(api, "ChampSelect")
+        self.assert_patch(api, 3, 157)
+
+    def test_ban_fallback_skips_protected_and_disabled_options(self):
+        api = FakeApi({
+            CHAMP_SELECT: draft(action(3, "ban"), team=[
+                {"cellId": 0}, {"cellId": 2, "championPickIntent": 157},
+            ]),
+            BANNABLE: [],
+            DISABLED: [777],
+        })
+        self.engine.tick(api, "ChampSelect")
+        self.assert_patch(api, 3, 238, completed=False)
+
+    def test_ban_fallback_respects_grid_selection_status(self):
+        api = FakeApi({
+            CHAMP_SELECT: draft(action(3, "ban")),
+            BANNABLE: [],
+            f"{GRID_CHAMPIONS}/157": {
+                "id": 157, "disabled": False, "selectionStatus": {"pickIntented": True},
+            },
+            f"{GRID_CHAMPIONS}/777": {
+                "id": 777, "disabled": True,
+            },
+        })
+        self.engine.tick(api, "ChampSelect")
+        self.assert_patch(api, 3, 238, completed=False)
+
+    def test_ban_fallback_never_confirms_an_unacknowledged_selection(self):
+        api = FakeApi({CHAMP_SELECT: draft(action(3, "ban")), BANNABLE: []})
+        for at in (0, 1.1, 2.2, 3.3, 4.4):
+            self.now = at
+            self.engine.tick(api, "ChampSelect")
+        self.assertEqual([body["championId"] for _, _, body in api.writes], [157, 777, 238])
+        self.assertTrue(all(not body["completed"] for _, _, body in api.writes))
+
+    def test_ban_fallback_moves_to_next_if_selection_rejected(self):
+        api = FakeApi({CHAMP_SELECT: draft(action(3, "ban")), BANNABLE: []})
+        api.write_error = LcuHttpError(409, "PATCH", CHAMP_SELECT + "/actions/3")
+        self.engine.tick(api, "ChampSelect")
+        self.assert_patch(api, 3, 157, completed=False)
+        self.now = 1.1
+        api.write_error = None
+        self.engine.tick(api, "ChampSelect")
+        self.assertEqual(api.writes[-1], (
+            "PATCH", CHAMP_SELECT + "/actions/3", {"championId": 777, "completed": False},
+        ))
+
+    def test_ban_fallback_revalidates_turn_after_grid_lookup(self):
+        session = draft(action(3, "ban"))
+        api = FakeApi({CHAMP_SELECT: session, BANNABLE: []})
+        def turn_ended(path):
+            if path == f"{GRID_CHAMPIONS}/157":
+                session["actions"][0][0]["isInProgress"] = False
+        api.before_read = turn_ended
+        self.engine.tick(api, "ChampSelect")
+        self.assertEqual(api.writes, [])
 
     def test_enemy_pick_intent_does_not_protect_a_ban(self):
         api = FakeApi({
@@ -430,6 +530,42 @@ class DelayedAutomationTests(unittest.TestCase):
         self.assertEqual(api.writes, [
             ("PATCH", CHAMP_SELECT + "/actions/3", {"championId": 777, "completed": True}),
         ])
+
+    def test_ban_selection_and_confirmation_each_wait_their_own_delay(self):
+        session = draft(action(3, "ban"))
+        api = FakeApi({CHAMP_SELECT: session, BANNABLE: []})
+        self.tick(api, "ChampSelect", 0.0)
+        self.tick(api, "ChampSelect", 3.99)
+        self.assertEqual(api.writes, [])
+        self.tick(api, "ChampSelect", 4.0)
+        self.assertEqual(api.writes, [
+            ("PATCH", CHAMP_SELECT + "/actions/3", {"championId": 157, "completed": False}),
+        ])
+        session["actions"][0][0]["championId"] = 157
+        api.responses[BANNABLE] = [157]
+        self.tick(api, "ChampSelect", 4.5)
+        self.tick(api, "ChampSelect", 8.49)
+        self.assertEqual(len(api.writes), 1)
+        self.tick(api, "ChampSelect", 8.5)
+        self.assertEqual(api.writes[-1], (
+            "PATCH", CHAMP_SELECT + "/actions/3", {"championId": 157, "completed": True},
+        ))
+        self.assertEqual(self.delay.call_count, 2)
+
+    def test_ban_does_not_confirm_if_ally_declares_staged_champion_during_delay(self):
+        session = draft(action(3, "ban"), team=[{"cellId": 0}, {"cellId": 2}])
+        api = FakeApi({CHAMP_SELECT: session, BANNABLE: []})
+        self.tick(api, "ChampSelect", 0.0)
+        self.tick(api, "ChampSelect", 4.0)
+        session["actions"][0][0]["championId"] = 157
+        self.tick(api, "ChampSelect", 4.5)
+        session["myTeam"][1]["championPickIntent"] = 157
+        self.tick(api, "ChampSelect", 8.5)
+        self.assertEqual(api.writes[-1], (
+            "PATCH", CHAMP_SELECT + "/actions/3", {"championId": 777, "completed": False},
+        ))
+        self.assertFalse(any(body["completed"] and body["championId"] == 157
+                             for _, _, body in api.writes))
 
     def test_pick_rechecks_available_champions_after_waiting(self):
         session = draft(action(1))

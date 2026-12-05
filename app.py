@@ -19,6 +19,7 @@ from pathlib import Path
 from automation import AutomationEngine, Settings
 from lcu import CHAMPION_SUMMARY, GAMEFLOW, LcuClient, LcuError, discover_credentials
 from portraits import DDRAGON, PortraitCache, valid_icon_name
+from updater import APP_VERSION, UpdateManager
 
 
 ROOT = Path(__file__).resolve().parent
@@ -69,7 +70,7 @@ def read_catalog(path: Path) -> dict:
 
 
 def fetch_json(url: str):
-    request = urllib.request.Request(url, headers={"User-Agent": "GragasAssist/1.0"})
+    request = urllib.request.Request(url, headers={"User-Agent": f"GragasAssist/{APP_VERSION}"})
     with urllib.request.urlopen(request, timeout=8) as response:
         data = response.read(4 * 1024 * 1024 + 1)
         if len(data) > 4 * 1024 * 1024:
@@ -99,6 +100,7 @@ class AppState:
         self.lock = threading.RLock()
         self.stop = threading.Event()
         self.logs = deque(maxlen=100)
+        self.updater = UpdateManager(ROOT, self.log, data_dir=self.data_dir)
         self.connection = "waiting"
         self.phase: str | None = None
         self.detail = "Abra o cliente do League of Legends. A conexão é automática."
@@ -179,6 +181,7 @@ class AppState:
                 "catalog_revision": self.catalog_revision,
                 "catalog_loading": self.catalog_loading,
                 "catalog_status": self.catalog_status,
+                "update": self.updater.snapshot(),
                 "logs": list(self.logs),
             }
 
@@ -399,8 +402,24 @@ class Handler(BaseHTTPRequestHandler):
             if self.path == "/api/refresh-champions":
                 started = state.refresh_catalog()
                 return self._json(202, {"started": started})
+            if self.path == "/api/check-update":
+                with state.lock:
+                    started = not state.stop.is_set() and state.updater.check()
+                return self._json(202, {"started": started, "update": state.updater.snapshot()})
+            if self.path == "/api/install-update":
+                version = body.get("version")
+                if not isinstance(version, str):
+                    return self._json(400, {"error": "Versão de atualização inválida."})
+                with state.lock:
+                    started = not state.stop.is_set() and state.updater.install(version)
+                if not started:
+                    return self._json(409, {"error": "Atualização indisponível ou já em andamento."})
+                return self._json(202, {"started": True, "update": state.updater.snapshot()})
             if self.path == "/api/shutdown":
-                state.stop.set()
+                with state.lock:
+                    if state.updater.is_installing():
+                        return self._json(409, {"error": "Aguarde o término da atualização."})
+                    state.stop.set()
                 self._json(200, {"stopped": True})
                 threading.Thread(target=self.server.shutdown, daemon=True).start()
                 return
@@ -431,6 +450,7 @@ def main() -> int:
     worker = threading.Thread(target=run_automation, args=(state,), daemon=True)
     worker.start()
     state.refresh_catalog()
+    state.updater.check()
     if not args.no_browser:
         threading.Thread(target=webbrowser.open, args=(url,), daemon=True).start()
     try:

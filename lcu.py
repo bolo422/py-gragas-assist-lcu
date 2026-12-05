@@ -19,6 +19,8 @@ READY_CHECK = "/lol-matchmaking/v1/ready-check"
 CHAMP_SELECT = "/lol-champ-select/v1/session"
 PICKABLE = "/lol-champ-select/v1/pickable-champion-ids"
 BANNABLE = "/lol-champ-select/v1/bannable-champion-ids"
+DISABLED = "/lol-champ-select/v1/disabled-champion-ids"
+GRID_CHAMPIONS = "/lol-champ-select/v1/grid-champions"
 CHAMPION_SUMMARY = "/lol-game-data/assets/v1/champion-summary.json"
 
 

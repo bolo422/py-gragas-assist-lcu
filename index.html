@@ -106,6 +106,10 @@
       padding: 13px 16px; background: #171c26; border: 1px solid var(--border); border-radius: 11px;
     }
     .catalog strong { font-weight: 600; font-size: 13px; }
+    .update-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+    #update-sha { overflow-wrap: anywhere; max-width: 100%; }
+    #update-install { background: #284c42; border-color: #4b776c; }
+    #update-install:hover:not(:disabled) { background: #365f53; }
     .button { border: 1px solid var(--border); background: var(--raised); color: var(--text);
       padding: 8px 13px; border-radius: 9px; white-space: nowrap; font-size: 13px; }
     .button:hover:not(:disabled) { background: #303b4c; }
@@ -153,6 +157,18 @@
       <p class="phase" id="phase">Aguardando</p>
     </div>
     <p id="detail" class="subtle">Iniciando o assistente local…</p>
+  </section>
+
+  <section class="catalog" aria-label="Atualizações do aplicativo">
+    <div>
+      <strong id="app-version">Gragas Assist — versão atual</strong>
+      <p id="update-status" class="subtle" role="status">Aguardando verificação de atualizações.</p>
+      <p id="update-sha" class="subtle" hidden></p>
+    </div>
+    <div class="update-actions">
+      <button id="update-check" type="button" class="button" disabled>Verificar atualizações</button>
+      <button id="update-install" type="button" class="button" hidden disabled>Atualizar</button>
+    </div>
   </section>
 
   <fieldset id="controls" disabled>
@@ -271,6 +287,7 @@
   let portraitCatalogKey = "";
   let confirmed = null, confirmedRevision = -1, pending = null, saving = false, lastLogs = "";
   let refreshRequested = false;
+  let releaseState = null, updateRequest = null;
   const phases = {
     None: "Fora da fila", Lobby: "No saguão", Matchmaking: "Buscando partida",
     ReadyCheck: "Partida encontrada", ChampSelect: "Seleção de campeões",
@@ -424,6 +441,43 @@
     $("logs").replaceChildren(fragment);
   }
 
+  function renderUpdate(update) {
+    releaseState = update;
+    $("app-version").textContent = "Gragas Assist v" + update.current_version;
+    $("update-sha").hidden = !update.installed_release;
+    $("update-sha").textContent = update.installed_release
+      ? "SHA-256 do ZIP instalado: " + update.installed_release.sha256 : "";
+    if ($("update-status").textContent !== update.detail) {
+      $("update-status").textContent = update.detail;
+    }
+    $("update-check").disabled = update.busy || !!updateRequest || update.restart_required ||
+      update.status === "recovery_required";
+    $("update-install").hidden = !update.available;
+    $("update-install").disabled = !update.available || update.busy || !!updateRequest;
+    if (update.available) {
+      $("update-install").textContent = "Atualizar para v" + update.latest_version;
+    }
+    $("shutdown").disabled = update.installing || updateRequest === "install";
+  }
+
+  async function requestUpdate(action, body = {}) {
+    if (!releaseState || updateRequest || stopped) return;
+    updateRequest = action;
+    renderUpdate(releaseState);
+    let errorMessage = "";
+    try {
+      const result = await post(action === "install" ? "/api/install-update" : "/api/check-update", body);
+      releaseState = result.update;
+    } catch (error) {
+      errorMessage = error.message;
+    } finally {
+      updateRequest = null;
+      renderUpdate(releaseState);
+      if (errorMessage) $("update-status").textContent = errorMessage;
+      await poll();
+    }
+  }
+
   function render(data) {
     if (!initialized || revision !== data.catalog_revision) {
       const settings = initialized ? readForm() : data.settings;
@@ -442,7 +496,7 @@
       saveStatus("Preferências sincronizadas");
     }
     $("controls").disabled = false;
-    $("shutdown").disabled = false;
+    renderUpdate(data.update);
     $("connection").dataset.state = data.connection;
     $("connection-text").textContent = data.connection === "connected" ? "Cliente conectado" : "Aguardando cliente";
     $("phase").textContent = data.phase ? (phases[data.phase] || data.phase) : "Cliente fechado";
@@ -468,6 +522,8 @@
       $("controls").disabled = true;
       $("refresh").disabled = true;
       $("shutdown").disabled = true;
+      $("update-check").disabled = true;
+      $("update-install").disabled = true;
     } finally { polling = false; }
   }
 
@@ -481,6 +537,12 @@
     catch (error) { $("catalog-status").textContent = error.message; }
     finally { refreshRequested = false; await poll(); }
   });
+  $("update-check").addEventListener("click", () => requestUpdate("check"));
+  $("update-install").addEventListener("click", () => {
+    if (releaseState && releaseState.available) {
+      requestUpdate("install", {version: releaseState.latest_version});
+    }
+  });
   $("shutdown").addEventListener("click", async () => {
     if (!confirm("Encerrar o Gragas Assist e interromper todas as automações?")) return;
     $("shutdown").disabled = true;
@@ -489,6 +551,8 @@
       stopped = true;
       $("controls").disabled = true;
       $("refresh").disabled = true;
+      $("update-check").disabled = true;
+      $("update-install").disabled = true;
       $("connection").dataset.state = "offline";
       $("connection-text").textContent = "Aplicativo encerrado";
       $("phase").textContent = "Automações desligadas";
